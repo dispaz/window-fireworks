@@ -1,0 +1,1050 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fireworks</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #02030a; font: 12px/1.4 "Segoe UI", system-ui, sans-serif; color: #dfe4ff; user-select: none; }
+  canvas { display: block; width: 100%; height: 100%; cursor: crosshair; touch-action: none; }
+  #panel { position: fixed; top: 12px; right: 12px; width: 210px; padding: 12px; border-radius: 12px; background: rgba(12,14,32,.68); border: 1px solid rgba(160,170,255,.18); backdrop-filter: blur(10px); transition: opacity .5s; }
+  #panel.idle { opacity: .12; }
+  #panel:hover { opacity: 1; }
+  #panel.hidden, #name.hidden { display: none; }
+  h1 { margin: 0 0 8px; font-size: 13px; letter-spacing: .18em; text-transform: uppercase; font-weight: 600; }
+  label { display: grid; grid-template-columns: 62px 1fr; align-items: center; gap: 6px; margin: 4px 0; }
+  input[type=range] { width: 100%; accent-color: #8b7bff; margin: 0; }
+  select, button { font: inherit; color: inherit; background: rgba(120,130,255,.14); border: 1px solid rgba(160,170,255,.25); border-radius: 7px; padding: 4px 6px; cursor: pointer; }
+  select { width: 100%; min-width: 0; }
+  option { background: #14162e; }
+  button:hover { background: rgba(120,130,255,.32); }
+  button[aria-pressed=true] { background: #6a5ae0; border-color: #a99dff; }
+  .row { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-top: 7px; }
+  .keys { margin-top: 9px; opacity: .6; font-size: 11px; }
+  #name { position: fixed; left: 14px; bottom: 10px; opacity: .55; letter-spacing: .08em; pointer-events: none; }
+  #error { position: fixed; inset: 0; display: none; place-content: center; text-align: center; font-size: 15px; padding: 20px; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="panel">
+  <h1>Fireworks</h1>
+  <label>Effect <select id="kind"><option value="">Surprise me</option></select></label>
+  <label>Rate <input id="rate" type="range" min="0.2" max="3" step="0.05" value="1"></label>
+  <label>Size <input id="size" type="range" min="0.4" max="1.8" step="0.05" value="1"></label>
+  <label>Trails <input id="trails" type="range" min="0" max="1" step="0.02" value="0.55"></label>
+  <label>Glow <input id="glow" type="range" min="0" max="2" step="0.05" value="1"></label>
+  <label>Gravity <input id="gravity" type="range" min="0.2" max="2" step="0.05" value="1"></label>
+  <label>Wind <input id="wind" type="range" min="-1" max="1" step="0.05" value="0"></label>
+  <div class="row"><button id="auto" aria-pressed="true">Auto show</button><button id="sound" aria-pressed="true">Sound</button></div>
+  <div class="row"><button id="finale">Finale</button><button id="full">Full screen</button></div>
+  <div class="keys">Click or drag: launch there<br>Space finale · H hide panel<br>F full screen · P pause · C clear</div>
+</div>
+<div id="name"></div>
+<div id="error"></div>
+
+<script>
+"use strict";
+// ---------------------------------------------------------------- helpers
+const TAU = Math.PI * 2;
+const rnd = (a = 1, b) => b === undefined ? Math.random() * a : a + Math.random() * (b - a);
+const rint = (a, b) => Math.floor(rnd(a, b + 1));
+const chance = p => Math.random() < p;
+const pick = arr => arr[Math.floor(Math.random() * arr.length)];
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+const $ = id => document.getElementById(id);
+
+const settings = { rate: 1, size: 1, trails: 0.55, glow: 1, gravity: 1, wind: 0, auto: true, sound: true };
+
+// ---------------------------------------------------------------- WebGL setup
+const canvas = $("c");
+const gl = canvas.getContext("webgl2", { antialias: false, alpha: false, powerPreference: "high-performance" });
+function fail(msg) { $("error").style.display = "grid"; $("error").textContent = msg; throw new Error(msg); }
+if (!gl) fail("This program needs WebGL 2. Open it in a current Edge, Chrome or Firefox.");
+const HDR = !!gl.getExtension("EXT_color_buffer_float");
+
+function compile(type, src) {
+  const s = gl.createShader(type);
+  gl.shaderSource(s, "#version 300 es\nprecision highp float;\n" + src);
+  gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) fail(gl.getShaderInfoLog(s));
+  return s;
+}
+function program(vs, fs) {
+  const p = gl.createProgram();
+  gl.attachShader(p, compile(gl.VERTEX_SHADER, vs));
+  gl.attachShader(p, compile(gl.FRAGMENT_SHADER, fs));
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) fail(gl.getProgramInfoLog(p));
+  const u = {};
+  const n = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS);
+  for (let i = 0; i < n; i++) {
+    const name = gl.getActiveUniform(p, i).name.replace("[0]", "");
+    u[name] = gl.getUniformLocation(p, name);
+  }
+  return { p, u };
+}
+
+const FULL_VS = `
+out vec2 uv;
+void main() {
+  vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
+  uv = p;
+  gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+}`;
+
+// Each particle is a glowing capsule stretched from its previous to its current position.
+const partProg = program(`
+layout(location=0) in vec2 corner;
+layout(location=1) in vec4 seg;
+layout(location=2) in vec4 col;
+uniform vec2 res;
+out vec2 vP; out float vLen; out vec3 vCol; out float vR;
+void main() {
+  vec2 d = seg.zw - seg.xy;
+  float len = length(d);
+  vec2 t = len > 0.001 ? d / len : vec2(1.0, 0.0);
+  vec2 n = vec2(-t.y, t.x);
+  float R = col.w * 3.0;
+  float along = corner.x < 0.0 ? -R : len + R;
+  vec2 p = seg.xy + t * along + n * corner.y * R;
+  vP = vec2(along, corner.y * R); vLen = len; vCol = col.rgb; vR = col.w;
+  gl_Position = vec4(p / res * 2.0 - 1.0, 0.0, 1.0);
+}`, `
+in vec2 vP; in float vLen; in vec3 vCol; in float vR;
+out vec4 o;
+void main() {
+  float dx = vP.x - clamp(vP.x, 0.0, vLen);
+  float d = length(vec2(dx, vP.y)) / vR;
+  float g = (exp(-d * d * 1.7) + 0.10 * exp(-d * 1.5)) * clamp(1.5 - d * 0.5, 0.0, 1.0);
+  o = vec4(vCol * g, 1.0);
+}`);
+
+const fadeProg = program(FULL_VS, `
+in vec2 uv; out vec4 o;
+uniform sampler2D tex; uniform float decay;
+void main() { o = vec4(max(texture(tex, uv).rgb * decay - 0.0015, 0.0), 1.0); }`);
+
+const downProg = program(FULL_VS, `
+in vec2 uv; out vec4 o;
+uniform sampler2D tex; uniform vec2 texel;
+void main() {
+  vec3 c = texture(tex, uv + texel * vec2(-1, -1)).rgb + texture(tex, uv + texel * vec2(1, -1)).rgb
+         + texture(tex, uv + texel * vec2(-1, 1)).rgb + texture(tex, uv + texel * vec2(1, 1)).rgb;
+  o = vec4(c * 0.25, 1.0);
+}`);
+
+const upProg = program(FULL_VS, `
+in vec2 uv; out vec4 o;
+uniform sampler2D tex; uniform vec2 texel;
+void main() {
+  vec3 c = vec3(0.0);
+  for (int x = -1; x <= 1; x++)
+    for (int y = -1; y <= 1; y++)
+      c += texture(tex, uv + texel * vec2(x, y)).rgb * float((2 - abs(x)) * (2 - abs(y)));
+  o = vec4(c / 16.0, 1.0);
+}`);
+
+const sceneProg = program(FULL_VS, `
+in vec2 uv; out vec4 o;
+uniform sampler2D fire, bloom, city;
+uniform float time, horizon, glow, aspect;
+uniform vec2 res;
+uniform vec4 lightPos[8];   // xy = uv position, z = intensity
+uniform vec3 lightCol[8];
+
+float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+
+vec3 flashes(vec2 p, float spread) {
+  vec3 c = vec3(0.0);
+  for (int i = 0; i < 8; i++) {
+    vec2 d = (p - lightPos[i].xy) * vec2(aspect, 1.0);
+    c += lightCol[i] * lightPos[i].z * exp(-dot(d, d) * spread);
+  }
+  return c;
+}
+vec3 sky(vec2 p) {
+  float h = clamp((p.y - horizon) / (1.0 - horizon), 0.0, 1.0);
+  vec3 c = mix(vec3(0.045, 0.035, 0.085), vec3(0.004, 0.006, 0.020), pow(h, 0.55));
+  vec2 g = p * res / 24.0, cell = floor(g);
+  float r = hash(cell);
+  if (r > 0.86) {
+    vec2 centre = 0.2 + 0.6 * vec2(hash(cell + 7.1), hash(cell + 3.3));
+    float d = length((g - cell - centre) * 24.0);
+    float twinkle = 0.65 + 0.35 * sin(time * (1.0 + hash(cell + 1.7) * 3.0) + r * 900.0);
+    c += vec3(0.45, 0.52, 0.72) * exp(-d * d * 0.9) * twinkle * h * (r - 0.86) * 7.0;
+  }
+  return c + flashes(p, 5.0) * 0.08;
+}
+vec3 glowAt(vec2 p) { return texture(fire, p).rgb + texture(bloom, p).rgb * glow * 0.55; }
+
+void main() {
+  vec3 col;
+  vec3 ambient = flashes(vec2(uv.x, horizon + 0.08), 1.2);
+  if (uv.y >= horizon) {
+    col = sky(uv) + glowAt(uv);
+    vec4 b = texture(city, vec2(uv.x, (uv.y - horizon) / (1.0 - horizon)));
+    col = mix(col, b.rgb * 0.75 + ambient * 0.035 + texture(bloom, uv).rgb * 0.05, b.a);
+  } else {
+    float depth = (horizon - uv.y) / horizon;
+    float wave = sin(uv.y * res.y * 0.55 / (0.4 + depth) + time * 2.2 + sin(uv.x * 37.0 + time * 0.7) * 2.0)
+               + 0.6 * sin(uv.y * res.y * 0.23 - time * 1.4 + uv.x * 91.0);
+    vec2 m = vec2(uv.x + wave * 0.0022 * (0.3 + depth), horizon + (horizon - uv.y) * 5.5 + wave * 0.006 * depth);
+    vec4 b = texture(city, vec2(m.x, (m.y - horizon) / (1.0 - horizon)));
+    vec3 refl = mix(sky(m) + glowAt(m), b.rgb * 0.8 + ambient * 0.03, b.a);
+    refl += texture(bloom, m).rgb * glow * 0.35;
+    col = vec3(0.004, 0.008, 0.018) + refl * (0.62 - 0.35 * depth) * (0.85 + 0.15 * wave) + ambient * 0.025;
+    col += vec3(0.10, 0.10, 0.18) * smoothstep(0.035, 0.0, depth) * 0.6;
+  }
+  // Tone map mostly by the brightest channel, so dense bursts keep their color instead of turning white.
+  float peak = max(max(col.r, col.g), max(col.b, 1e-4));
+  col = mix(col / peak * (1.0 - exp(-peak * 1.25)), 1.0 - exp(-col * 1.25), 0.3);
+  col += (hash(uv * res + fract(time)) - 0.5) / 255.0;
+  o = vec4(col, 1.0);
+}`);
+
+// ---------------------------------------------------------------- buffers
+const MAX_PARTICLES = 45000;
+const instData = new Float32Array(MAX_PARTICLES * 8);
+const vao = gl.createVertexArray();
+const emptyVao = gl.createVertexArray();
+gl.bindVertexArray(vao);
+const cornerBuf = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, cornerBuf);
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+gl.enableVertexAttribArray(0);
+gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+const instBuf = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, instBuf);
+gl.bufferData(gl.ARRAY_BUFFER, instData.byteLength, gl.DYNAMIC_DRAW);
+for (let i = 1; i <= 2; i++) {
+  gl.enableVertexAttribArray(i);
+  gl.vertexAttribPointer(i, 4, gl.FLOAT, false, 32, (i - 1) * 16);
+  gl.vertexAttribDivisor(i, 1);
+}
+gl.bindVertexArray(null);
+
+function texture(w, h) {
+  const t = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, t);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  if (w) gl.texImage2D(gl.TEXTURE_2D, 0, HDR ? gl.RGBA16F : gl.RGBA8, w, h, 0, gl.RGBA, HDR ? gl.HALF_FLOAT : gl.UNSIGNED_BYTE, null);
+  return t;
+}
+function target(w, h) {
+  const tex = texture(w, h), fbo = gl.createFramebuffer();
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+  gl.clearColor(0, 0, 0, 1);
+  gl.clear(gl.COLOR_BUFFER_BIT);
+  return { tex, fbo, w, h };
+}
+const cityTex = texture();
+
+const HORIZON_UNITS = 130, VIEW_H = 1000, FOCAL = 1700;
+let W = 0, H = 0, unit = 1, worldW = 1600, trailA, trailB, mips = [];
+
+function resize() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+  const w = Math.max(64, Math.round(innerWidth * dpr)), h = Math.max(64, Math.round(innerHeight * dpr));
+  if (w === W && h === H) return;
+  W = canvas.width = w; H = canvas.height = h;
+  unit = H / VIEW_H; worldW = W / unit;
+  for (const t of [trailA, trailB, ...mips]) if (t) { gl.deleteTexture(t.tex); gl.deleteFramebuffer(t.fbo); }
+  trailA = target(W, H); trailB = target(W, H);
+  mips = [];
+  let mw = W, mh = H;
+  for (let i = 0; i < 6 && Math.min(mw, mh) > 8; i++) { mw = mw >> 1; mh = mh >> 1; mips.push(target(mw, mh)); }
+  buildCity();
+}
+
+// Procedural skyline, different on every start and resize.
+function buildCity() {
+  const c = document.createElement("canvas");
+  c.width = W; c.height = Math.round(H * (1 - HORIZON_UNITS / VIEW_H));
+  const g = c.getContext("2d");
+  const k = unit;
+  const layer = (color, minH, maxH, minW, maxW, lit) => {
+    for (let x = -rnd(30) * k; x < c.width; ) {
+      const bw = rnd(minW, maxW) * k;
+      const edge = Math.abs((x + bw / 2) / c.width - 0.5) * 2;
+      const bh = rnd(minH, maxH) * k * (0.55 + 0.7 * edge);
+      const top = c.height - bh;
+      g.fillStyle = color;
+      g.fillRect(x, top, bw + 1, bh);
+      const roof = rint(0, 4);
+      if (roof === 0) g.fillRect(x + bw * 0.45, top - rnd(10, 32) * k, Math.max(1, 2 * k), 34 * k);
+      if (roof === 1) g.fillRect(x + bw * 0.2, top - 7 * k, bw * 0.6, 8 * k);
+      if (roof === 2) { g.beginPath(); g.moveTo(x, top + 1); g.lineTo(x + bw / 2, top - bw * 0.35); g.lineTo(x + bw, top + 1); g.fill(); }
+      const tone = pick(["255,196,110", "255,224,170", "150,200,255", "255,160,90"]);
+      for (let wx = x + 4 * k; wx < x + bw - 5 * k; wx += 7 * k)
+        for (let wy = top + 6 * k; wy < c.height - 5 * k; wy += 9 * k)
+          if (chance(lit)) { g.fillStyle = `rgba(${tone},${rnd(0.18, 0.7)})`; g.fillRect(wx, wy, 2.6 * k, 3.4 * k); }
+      x += bw + rnd(0, 6) * k;
+    }
+  };
+  layer("#0b0a1a", 30, 115, 24, 70, 0.05);
+  layer("#030309", 12, 62, 30, 90, 0.09);
+  gl.bindTexture(gl.TEXTURE_2D, cityTex);
+  gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, c);
+  gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+}
+
+// ---------------------------------------------------------------- color
+function hsl(h, s, l) {
+  h = ((h % 1) + 1) % 1;
+  const f = n => {
+    const k = (n + h * 12) % 12;
+    return l - s * Math.min(l, 1 - l) * Math.max(-1, Math.min(k - 3, 9 - k, 1));
+  };
+  return [f(0), f(8), f(4)];
+}
+const GOLD = [1.0, 0.66, 0.22], SILVER = [0.78, 0.86, 1.0], WHITE = [1, 0.96, 0.9];
+const hueName = h => ["crimson", "amber", "gold", "lime", "emerald", "mint", "cyan", "azure", "sapphire", "violet", "magenta", "rose"][Math.floor((((h % 1) + 1) % 1) * 12)];
+
+function makePalette() {
+  const h = rnd(1), vivid = l => hsl(l, rnd(0.85, 1), rnd(0.5, 0.64));
+  const schemes = [
+    () => ({ name: hueName(h), colors: [vivid(h)] }),
+    () => ({ name: hueName(h), colors: [vivid(h), vivid(h + 0.08), vivid(h - 0.08)] }),
+    () => ({ name: `${hueName(h)} & ${hueName(h + 0.5)}`, colors: [vivid(h), vivid(h + 0.5)] }),
+    () => ({ name: "tricolor", colors: [vivid(h), vivid(h + 1 / 3), vivid(h + 2 / 3)] }),
+    () => ({ name: "rainbow", colors: Array.from({ length: 12 }, (_, i) => vivid(h + i / 12)) }),
+    () => ({ name: `pastel ${hueName(h)}`, colors: [hsl(h, 0.9, 0.78), hsl(h + 0.2, 0.9, 0.78)] }),
+    () => ({ name: `golden ${hueName(h)}`, colors: [GOLD, vivid(h)] }),
+    () => ({ name: `silver ${hueName(h)}`, colors: [SILVER, vivid(h)] }),
+  ];
+  return pick(schemes)();
+}
+
+// ---------------------------------------------------------------- particles
+const F_FLICKER = 1, F_STROBE = 2, F_CRACKLE = 4, F_SPLIT = 8, F_SWIM = 16, F_EMIT = 32, F_ROCKET = 64, F_SUB = 128, F_SPIN = 256;
+let parts = [];
+const pool = [];
+
+function spawn(x, y, z, vx, vy, vz, life, color, size) {
+  if (parts.length >= MAX_PARTICLES) return null;
+  const p = pool.pop() || {};
+  p.x = x; p.y = y; p.z = z; p.vx = vx; p.vy = vy; p.vz = vz;
+  p.age = 0; p.life = life; p.c = color; p.c2 = null; p.shift = 0.5; p.size = size;
+  p.drag = 1.6; p.grav = 1; p.flags = 0; p.phase = rnd(TAU); p.bright = 1; p.hot = 1;
+  p.emit = 0; p.acc = 0; p.tail = color; p.tailLife = 0.5; p.shell = null; p.spin = 0;
+  const s = FOCAL / (FOCAL + z);
+  p.px = (worldW / 2 + (x - worldW / 2) * s) * unit;
+  p.py = (450 + (y + HORIZON_UNITS - 450) * s) * unit;
+  parts.push(p);
+  return p;
+}
+
+// ---------------------------------------------------------------- burst shapes
+// Every shape returns a list of [dx, dy, dz] velocity directions (length ~1).
+function sphere(n, jitter = 0.06) {
+  const out = [], off = rnd(TAU);
+  for (let i = 0; i < n; i++) {
+    const y = 1 - 2 * (i + 0.5) / n, r = Math.sqrt(1 - y * y), a = i * 2.39996 + off;
+    const m = 1 + rnd(-jitter, jitter);
+    out.push([Math.cos(a) * r * m, y * m, Math.sin(a) * r * m]);
+  }
+  return out;
+}
+function rotator(ax, ay, az) {
+  const [ca, sa, cb, sb, cc, sc] = [Math.cos(ax), Math.sin(ax), Math.cos(ay), Math.sin(ay), Math.cos(az), Math.sin(az)];
+  return ([x, y, z]) => {
+    let t = y * ca - z * sa; z = y * sa + z * ca; y = t;
+    t = x * cb + z * sb; z = -x * sb + z * cb; x = t;
+    t = x * cc - y * sc; y = x * sc + y * cc; x = t;
+    return [x, y, z];
+  };
+}
+// Flat figures face the viewer with a slight random tilt so they stay readable.
+const facing = pts => pts.map(rotator(rnd(-0.45, 0.45), rnd(-0.55, 0.55), rnd(-0.25, 0.25)));
+const curve = (n, f) => Array.from({ length: n }, (_, i) => { const [x, y] = f(i / n); return [x, y, 0]; });
+
+const shapes = {
+  ring(n) {
+    let out = [];
+    const rings = rint(1, 3);
+    for (let r = 0; r < rings; r++) {
+      const m = Math.round(n * 0.45), s = 1 - r * rnd(0.12, 0.25);
+      out = out.concat(curve(m, t => [Math.cos(t * TAU) * s, Math.sin(t * TAU) * s])
+        .map(rotator(rnd(-1.3, 1.3), rnd(-1.3, 1.3), rnd(TAU))));
+    }
+    return out;
+  },
+  saturn(n) {
+    const tilt = rotator(rnd(0.9, 1.3), 0, rnd(-0.8, 0.8));
+    const band = curve(Math.round(n * 0.55), t => [Math.cos(t * TAU) * 1.3, Math.sin(t * TAU) * 1.3]);
+    return sphere(Math.round(n * 0.45)).map(v => v.map(c => c * 0.55))
+      .concat(band.map(([x, y]) => tilt([x, y, rnd(-0.04, 0.04)])));
+  },
+  heart(n) {
+    return facing(curve(n, t => {
+      const a = t * TAU;
+      return [Math.pow(Math.sin(a), 3), (13 * Math.cos(a) - 5 * Math.cos(2 * a) - 2 * Math.cos(3 * a) - Math.cos(4 * a)) / 16];
+    }));
+  },
+  star(n) {
+    const points = rint(4, 8), inner = rnd(0.35, 0.55), rot = rnd(-0.3, 0.3) + Math.PI / 2;
+    const v = i => { const r = i % 2 ? inner : 1.15, a = rot + i * Math.PI / points; return [Math.cos(a) * r, Math.sin(a) * r]; };
+    return facing(curve(n, t => {
+      const s = t * points * 2, i = Math.floor(s), f = s - i, a = v(i), b = v(i + 1);
+      return [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f];
+    }));
+  },
+  galaxy(n) {
+    const arms = rint(2, 6), twist = rnd(1.4, 4) * pick([-1, 1]);
+    return facing(curve(n, t => {
+      const arm = Math.floor(t * arms), f = (t * arms) % 1, a = arm * TAU / arms + f * twist, r = 0.12 + f * 1.05;
+      return [Math.cos(a) * r, Math.sin(a) * r];
+    }));
+  },
+  rose(n) {
+    const k = rint(2, 7);
+    return facing(curve(n, t => {
+      const a = t * Math.PI * (k % 2 ? 1 : 2), r = Math.cos(k * a) * 1.2;
+      return [Math.cos(a) * r, Math.sin(a) * r];
+    }));
+  },
+  butterfly(n) {
+    return facing(curve(n, t => {
+      const a = t * TAU * 2;
+      const r = (Math.exp(Math.cos(a)) - 2 * Math.cos(4 * a) + Math.pow(Math.sin(a / 12), 5)) * 0.34;
+      return [Math.sin(a) * r, Math.cos(a) * r];
+    }));
+  },
+  smiley(n) {
+    const face = curve(Math.round(n * 0.55), t => [Math.cos(t * TAU), Math.sin(t * TAU)]);
+    const mouth = curve(Math.round(n * 0.25), t => { const a = Math.PI * (1.15 + t * 0.7); return [Math.cos(a) * 0.62, Math.sin(a) * 0.62]; });
+    const eyes = curve(Math.round(n * 0.2), t => [(t < 0.5 ? -0.36 : 0.36) + rnd(-0.05, 0.05), 0.34 + rnd(-0.08, 0.08)]);
+    return face.concat(mouth, eyes).map(rotator(rnd(-0.2, 0.2), rnd(-0.3, 0.3), rnd(-0.25, 0.25)));
+  },
+  // 3-D "superformula": practically endless alien flower / crystal shapes.
+  alien(n) {
+    const m = rint(3, 9), n1 = rnd(0.35, 1.6), n2 = rnd(0.6, 2.4), n3 = rnd(0.6, 2.4);
+    const sf = a => Math.pow(Math.pow(Math.abs(Math.cos(m * a / 4)), n2) + Math.pow(Math.abs(Math.sin(m * a / 4)), n3), -1 / n1);
+    const raw = sphere(Math.round(n * 1.25), 0).map(([x, y, z]) => {
+      const r = sf(Math.atan2(z, x)) * sf(Math.asin(clamp(y, -1, 1)));
+      return [x * r, y * r, z * r];
+    });
+    const max = Math.max(...raw.map(v => Math.hypot(...v))) || 1;
+    return raw.map(v => v.map(c => c * 1.2 / max)).map(rotator(rnd(TAU), rnd(TAU), rnd(TAU)));
+  },
+};
+
+// ---------------------------------------------------------------- effects
+// base: stars at size 1; speed: blast radius in world units; rest tunes physics.
+const EFFECTS = {
+  peony:         { w: 10, base: 170, speed: 230, life: [1.3, 1.9] },
+  chrysanthemum: { w: 9,  base: 130, speed: 250, life: [1.5, 2.2], emit: 22, tailLife: 0.55 },
+  willow:        { w: 6,  base: 110, speed: 215, life: [2.8, 4.0], drag: 1.25, grav: 1.1, emit: 24, tailLife: 1.25, gold: true },
+  palm:          { w: 6,  base: 14,  speed: 270, life: [1.6, 2.3], drag: 1.2, emit: 90, tailLife: 0.7, big: 1.9 },
+  crossette:     { w: 6,  base: 26,  speed: 230, life: [1.5, 1.8], drag: 1.4, emit: 26, tailLife: 0.3, flags: F_SPLIT, big: 1.5 },
+  crackle:       { w: 6,  base: 130, speed: 200, life: [1.1, 2.0], flags: F_CRACKLE },
+  strobe:        { w: 5,  base: 110, speed: 190, life: [2.4, 3.6], drag: 2.0, grav: 0.55, flags: F_STROBE, big: 1.25 },
+  fish:          { w: 5,  base: 70,  speed: 150, life: [2.0, 3.0], drag: 1.7, grav: 0.35, flags: F_SWIM, emit: 30, tailLife: 0.28 },
+  dandelion:     { w: 4,  base: 380, speed: 240, life: [0.9, 2.1], size: 0.65, flags: F_FLICKER },
+  horsetail:     { w: 4,  base: 100, speed: 120, life: [2.6, 3.8], drag: 1.1, grav: 1.7, emit: 24, tailLife: 0.9, up: 1.1 },
+  pinwheel:      { w: 4,  base: 60,  speed: 210, life: [1.6, 2.4], drag: 1.3, grav: 0.4, flags: F_SPIN, emit: 46, tailLife: 0.5, flat: true },
+  cluster:       { w: 5,  base: 7,   speed: 190, life: [0.7, 1.2], drag: 1.0, flags: F_SUB, emit: 30, tailLife: 0.35 },
+  ring:          { w: 5,  base: 170, speed: 220, life: [1.4, 2.0], shape: "ring" },
+  saturn:        { w: 4,  base: 200, speed: 215, life: [1.5, 2.1], shape: "saturn" },
+  heart:         { w: 3,  base: 130, speed: 200, life: [1.5, 2.1], shape: "heart", grav: 0.45 },
+  star:          { w: 4,  base: 140, speed: 210, life: [1.5, 2.1], shape: "star", grav: 0.45 },
+  galaxy:        { w: 4,  base: 190, speed: 230, life: [1.6, 2.4], shape: "galaxy", grav: 0.45 },
+  rose:          { w: 3,  base: 190, speed: 215, life: [1.5, 2.1], shape: "rose", grav: 0.45 },
+  butterfly:     { w: 2,  base: 230, speed: 210, life: [1.6, 2.2], shape: "butterfly", grav: 0.4 },
+  smiley:        { w: 1,  base: 130, speed: 200, life: [1.7, 2.2], shape: "smiley", grav: 0.4 },
+  alien:         { w: 7,  base: 260, speed: 240, life: [1.5, 2.3], shape: "alien" },
+};
+const weighted = [];
+for (const [k, v] of Object.entries(EFFECTS)) for (let i = 0; i < v.w; i++) weighted.push(k);
+let lastKind = "";
+
+function makeShell(kind) {
+  if (!EFFECTS[kind]) { do kind = pick(weighted); while (kind === lastKind); }
+  lastKind = kind;
+  const roll = Math.random();
+  const size = (roll < 0.12 ? rnd(0.4, 0.65) : roll > 0.92 ? rnd(1.45, 1.85) : rnd(0.75, 1.25)) * settings.size;
+  const def = EFFECTS[kind];
+  const pal = def.gold && chance(0.6) ? { name: pick(["golden", "silver"]), colors: [chance(0.6) ? GOLD : SILVER] } : makePalette();
+  return {
+    kind, size, pal,
+    colorMode: pick(["random", "random", "bands", "halves", "radial"]),
+    shift: chance(0.25) ? (chance(0.5) ? WHITE : hsl(rnd(1), 1, 0.6)) : null,
+    shiftAt: rnd(0.35, 0.65),
+    flicker: chance(0.14),
+    crackleEnd: chance(0.08),
+    pistil: !def.shape && !["palm", "crossette", "cluster", "pinwheel"].includes(kind) && chance(0.3),
+    glitterTail: chance(0.1),
+  };
+}
+
+function burst(x, y, z, shell, bvx = 0, bvy = 0, scale = 1) {
+  const def = EFFECTS[shell.kind], size = shell.size * scale;
+  const density = parts.length > 25000 ? 0.45 : parts.length > 15000 ? 0.7 : 1;
+  const count = Math.max(6, Math.round(def.base * Math.pow(size, 1.25) * density * rnd(0.85, 1.15)));
+  let dirs = def.shape ? shapes[def.shape](count) : sphere(count, 0.09);
+  if (def.flat) dirs = facing(curve(Math.min(count, 14), t => [Math.cos(t * TAU), Math.sin(t * TAU)]));
+  const cols = shell.pal.colors;
+  const drag = (def.drag || 1.8) * rnd(0.9, 1.1);
+  const speed = def.speed * size * drag;
+  const life = rnd(def.life[0], def.life[1]) * (0.8 + 0.2 * size);
+  const spinDir = pick([-1, 1]);
+  const bandAxis = rotator(rnd(TAU), rnd(TAU), 0);
+
+  // Outline shapes pile their stars onto a line, so each one burns a little dimmer.
+  const dim = def.shape && def.shape !== "alien" ? 0.7 : 1;
+
+  dirs.forEach((d, i) => {
+    let color;
+    if (shell.colorMode === "bands") color = cols[Math.floor((bandAxis(d)[1] * 0.5 + 0.5) * 5.99) % cols.length] || cols[0];
+    else if (shell.colorMode === "halves") color = cols[bandAxis(d)[0] > 0 ? 0 : cols.length - 1];
+    else if (shell.colorMode === "radial") color = cols[Math.floor((Math.atan2(d[1], d[0]) / TAU + 0.5) * cols.length) % cols.length];
+    else color = pick(cols);
+    const jit = def.shape ? rnd(0.975, 1.025) : rnd(0.94, 1.06);
+    const p = spawn(x, y, z,
+      d[0] * speed * jit + bvx, d[1] * speed * jit + bvy + (def.up ? speed * def.up * 0.6 : 0), d[2] * speed * jit,
+      life * (def.shape ? rnd(0.94, 1.06) : rnd(0.8, 1.2)), color,
+      (def.size || 1) * (def.big || 1) * rnd(1.7, 2.5) * (0.75 + 0.25 * size));
+    if (!p) return;
+    p.bright = dim; p.drag = drag; p.grav = def.grav ?? 0.8; p.flags = def.flags || 0;
+    p.c2 = shell.shift; p.shift = shell.shiftAt;
+    if (shell.flicker) p.flags |= F_FLICKER;
+    if (shell.crackleEnd && chance(0.4)) p.flags |= F_CRACKLE;
+    if (def.emit) { p.flags |= F_EMIT; p.emit = def.emit * density; p.tailLife = def.tailLife; }
+    else if (shell.glitterTail) { p.flags |= F_EMIT; p.emit = 7 * density; p.tailLife = 0.45; }
+    p.tail = def.gold || (def.emit && i % 3 === 0) ? GOLD : color;
+    if (p.flags & F_SPIN) p.spin = spinDir * rnd(1.8, 2.2);
+    if (p.flags & F_SUB) { p.life = rnd(def.life[0], def.life[1]); p.shell = { ...shell, kind: pick(["peony", "peony", "crackle", "ring", "strobe"]), size: size * rnd(0.34, 0.5), pal: chance(0.5) ? shell.pal : makePalette(), pistil: false, shift: null }; }
+  });
+
+  if (shell.pistil) {
+    const inner = makePalette().colors[0];
+    for (const d of sphere(Math.round(55 * size * density), 0.1)) {
+      const p = spawn(x, y, z, d[0] * speed * 0.42 + bvx, d[1] * speed * 0.42 + bvy, d[2] * speed * 0.42, life * rnd(0.75, 0.95), inner, rnd(1.8, 2.6));
+      if (p) { p.drag = drag; p.grav = 0.8; if (shell.flicker) p.flags = F_FLICKER; }
+    }
+  }
+  // Central flash and sky illumination.
+  const flash = spawn(x, y, z, 0, 0, 0, 0.16, WHITE, 11 * size);
+  if (flash) { flash.grav = 0; flash.bright = 1.1; }
+  addLight(flash || { px: 0, py: 0 }, cols[0], 0.75 * Math.min(1.5, size));
+  const far = clamp((z + 180) / 600, 0, 1);
+  sound.boom(size, (x / worldW) * 2 - 1, far);
+  if (def.flags === F_CRACKLE || shell.crackleEnd) sound.crackle((x / worldW) * 2 - 1, life * 0.8 + far * 0.45, def.flags === F_CRACKLE ? 1 : 0.45);
+}
+
+function launch(tx, ty, kind, style) {
+  const shell = makeShell(kind || $("kind").value);
+  tx = tx ?? rnd(worldW * 0.08, worldW * 0.92);
+  ty = clamp(ty ?? rnd(390, 720), 150, 830);
+  const z = rnd(-180, 420);
+  // Aim so that the burst appears where requested despite the perspective projection.
+  const inv = (FOCAL + z) / FOCAL;
+  const wx = worldW / 2 + (tx - worldW / 2) * inv;
+  const wy = 450 + (ty + HORIZON_UNITS - 450) * inv - HORIZON_UNITS;
+  const startX = clamp(wx + rnd(-140, 140), 20, worldW - 20);
+  const T = 0.55 + Math.sqrt(Math.max(wy, 60)) * 0.032 * rnd(0.85, 1.15);
+  style = style || pick(["spark", "spark", "spark", "comet", "corkscrew", "silent"]);
+  const color = style === "comet" ? shell.pal.colors[0] : GOLD;
+  const r = spawn(startX, 0, z, (wx - startX) / T, 2 * wy / T, 0, T, color, style === "comet" ? 4.2 : 2.6);
+  if (!r) return;
+  r.flags = F_ROCKET | (style === "silent" ? 0 : F_EMIT) | (style === "corkscrew" ? F_SPIN : 0);
+  r.drag = 0; r.grav = 0; r.shell = shell; r.ay = -2 * wy / (T * T);
+  r.emit = style === "comet" ? 110 : 55; r.tail = style === "comet" ? color : GOLD; r.tailLife = style === "comet" ? 0.55 : 0.32;
+  r.bright = style === "silent" ? 0.45 : 1;
+  if (chance(0.25)) sound.whistle((startX / worldW) * 2 - 1, T);
+  else sound.launch((startX / worldW) * 2 - 1);
+  $("name").textContent = `${shell.pal.name} ${shell.kind}${shell.size > 1.4 * settings.size ? " · giant" : ""}`;
+}
+
+// Ground effects launched from the waterline.
+let emitters = [];
+function fountain(x = rnd(worldW * 0.1, worldW * 0.9)) {
+  const pal = makePalette(), dur = rnd(2.5, 5), power = rnd(330, 520), spread = rnd(0.12, 0.4);
+  const candle = chance(0.35);
+  let t = 0, next = 0, acc = 0;
+  if (!candle) sound.fountain((x / worldW) * 2 - 1, dur);
+  emitters.push(dt => {
+    t += dt;
+    const fade = Math.min(1, (dur - t) * 1.5, t * 3);
+    if (candle) {
+      next -= dt;
+      if (next <= 0) {
+        next = 0.34;
+        const p = spawn(x, 2, 0, rnd(-60, 60), power * rnd(1.25, 1.6), 0, rnd(1.0, 1.4), pick(pal.colors), 5);
+        if (p) { p.drag = 0.7; p.grav = 2.2; p.flags = F_EMIT | (chance(0.3) ? F_CRACKLE : 0); p.emit = 45; p.tail = p.c; p.tailLife = 0.4; }
+        sound.launch((x / worldW) * 2 - 1);
+      }
+    } else {
+      acc += dt * 240 * fade;
+      while (acc > 1) {
+        acc -= 1;
+        const a = Math.PI / 2 + rnd(-spread, spread), v = power * rnd(0.45, 1.0);
+        const p = spawn(x, 2, 0, Math.cos(a) * v, Math.sin(a) * v, rnd(-40, 40), rnd(0.6, 1.5), pick(pal.colors), rnd(1.3, 2.4));
+        if (p) { p.drag = 0.8; p.grav = 2.4; p.c2 = GOLD; p.shift = 0.6; if (chance(0.25)) p.flags = F_FLICKER; }
+      }
+    }
+    return t < dur;
+  });
+}
+
+// ---------------------------------------------------------------- choreography
+let queue = [];
+const later = (s, fn) => queue.push({ t: s, fn });
+
+function volley() {
+  const type = rint(0, 4), n = rint(4, 8), kind = $("kind").value || pick(weighted);
+  const x = i => worldW * (0.1 + 0.8 * i / (n - 1));
+  const y = rnd(450, 650);
+  for (let i = 0; i < n; i++) {
+    if (type === 0) later(i * 0.16, () => launch(x(i), y + Math.sin(i / (n - 1) * Math.PI) * 130, kind, "comet"));
+    else if (type === 1) later(0, () => launch(x(i), y, kind, "spark"));
+    else if (type === 2) later(Math.abs(i - (n - 1) / 2) * 0.22, () => launch(x(i), y - Math.abs(i - (n - 1) / 2) * 45, kind));
+    else if (type === 3) later(i * 0.3, () => launch(worldW / 2 + rnd(-90, 90), 330 + i * 65, undefined, "spark"));
+    else later(rnd(0, 1.2), () => launch());
+  }
+}
+
+function finale() {
+  fountain(worldW * 0.15); fountain(worldW * 0.85);
+  for (let i = 0; i < 28; i++) later(i * 0.17 + rnd(0.1), () => launch());
+  later(1.5, volley);
+  later(5.6, () => { for (let i = 0; i < 7; i++) launch(worldW * (0.12 + 0.127 * i), rnd(480, 740), pick(["willow", "chrysanthemum", "peony"]), "silent"); });
+}
+
+let autoTimer = 0, showClock = 0, nextVolley = rnd(7, 12), nextFountain = rnd(9, 18);
+function direct(dt) {
+  for (const q of queue) q.t -= dt;
+  const due = queue.filter(q => q.t <= 0);
+  queue = queue.filter(q => q.t > 0);
+  due.forEach(q => q.fn());
+  if (!settings.auto) return;
+  showClock += dt;
+  autoTimer -= dt * settings.rate;
+  if (autoTimer <= 0) {
+    autoTimer = rnd(0.25, 1.25);
+    launch();
+    if (chance(0.12)) later(rnd(0.1, 0.4), () => launch());
+  }
+  if (showClock > nextVolley) { volley(); nextVolley = showClock + rnd(9, 18) / settings.rate; }
+  if (showClock > nextFountain) { fountain(); nextFountain = showClock + rnd(12, 24) / settings.rate; }
+}
+
+// ---------------------------------------------------------------- lights
+const lights = Array.from({ length: 8 }, () => ({ x: 0, y: 0, i: 0, c: [0, 0, 0] }));
+function addLight(p, color, intensity) {
+  let l = lights[0];
+  for (const c of lights) if (c.i < l.i) l = c;
+  l.x = p.px / W; l.y = p.py / H; l.i = intensity; l.c = color;
+}
+
+// ---------------------------------------------------------------- simulation
+let gust = 0, simTime = 0;
+function update(dt) {
+  simTime += dt;
+  for (const l of lights) l.i *= Math.exp(-2.8 * dt);
+  gust = settings.wind * 110 + Math.sin(simTime * 0.23) * 9 + Math.sin(simTime * 0.71) * 5;
+  const G = 105 * settings.gravity;
+  const halfW = worldW / 2;
+  const sparkRoom = parts.length < MAX_PARTICLES * 0.8;
+  let n = 0;
+  const count = parts.length;  // particles born this frame are drawn from the next one
+  const born = [];
+
+  for (let i = 0; i < count; i++) {
+    const p = parts[i];
+    p.age += dt;
+    const flags = p.flags;
+    let dead = p.age >= p.life;
+
+    if (flags & F_ROCKET) {
+      p.vy += p.ay * dt;
+      p.x += p.vx * dt; p.y += p.vy * dt;
+      if (flags & F_SPIN) p.x += Math.cos(p.age * 22 + p.phase) * 130 * dt;
+    } else {
+      const f = Math.exp(-p.drag * dt);
+      p.vx = p.vx * f + gust * dt * Math.min(1, p.drag);
+      p.vy = p.vy * f - G * p.grav * dt;
+      p.vz *= f;
+      if (flags & F_SWIM) {
+        const a = Math.sin(p.age * 13 + p.phase) * 950 * dt, len = Math.hypot(p.vx, p.vy) || 1;
+        p.vx += -p.vy / len * a; p.vy += p.vx / len * a;
+      }
+      if (flags & F_SPIN) {
+        const c = Math.cos(p.spin * dt), s = Math.sin(p.spin * dt), vx = p.vx;
+        p.vx = vx * c - p.vy * s; p.vy = vx * s + p.vy * c;
+      }
+      p.x += p.vx * dt; p.y += p.vy * dt; p.z += p.vz * dt;
+    }
+
+    const persp = FOCAL / (FOCAL + p.z);
+    const sx = (halfW + (p.x - halfW) * persp) * unit;
+    const sy = (450 + (p.y + HORIZON_UNITS - 450) * persp) * unit;
+
+    if (flags & F_EMIT && sparkRoom && !dead) {
+      p.acc += p.emit * dt * (1 - 0.6 * p.age / p.life);
+      while (p.acc >= 1) {
+        p.acc -= 1;
+        const back = Math.random() * dt;
+        born.push([p.x - p.vx * back, p.y - p.vy * back, p.z, rnd(-14, 14) + p.vx * 0.06, rnd(-14, 14) + p.vy * 0.04, 0, p.tailLife * rnd(0.4, 1.25), p.tail, rnd(0.8, 1.5), 0.55]);
+      }
+    }
+
+    if (flags & F_SPLIT && p.age > p.life * 0.55) {
+      const base = rnd(TAU);
+      for (let k = 0; k < 4; k++) {
+        const a = base + k * TAU / 4;
+        const c = spawn(p.x, p.y, p.z, p.vx * 0.3 + Math.cos(a) * 190, p.vy * 0.3 + Math.sin(a) * 190, p.vz * 0.3, rnd(0.6, 0.95), p.c, p.size * 0.8);
+        if (c) { c.flags = F_EMIT | (chance(0.3) ? F_CRACKLE : 0); c.emit = 30; c.tail = p.tail; c.tailLife = 0.25; c.drag = 1.8; }
+      }
+      if (chance(0.15)) sound.pop((p.x / worldW) * 2 - 1);
+      dead = true;
+    }
+
+    if (dead) {
+      if (flags & F_ROCKET) burst(p.x, p.y, p.z, p.shell, p.vx * 0.25, p.vy * 0.25);
+      else if (flags & F_SUB) burst(p.x, p.y, p.z, p.shell, p.vx * 0.3, p.vy * 0.3);
+      else if (flags & F_CRACKLE && sparkRoom) {
+        for (let k = 0; k < 4; k++)
+          born.push([p.x, p.y, p.z, rnd(-130, 130), rnd(-130, 130), 0, rnd(0.08, 0.45), chance(0.5) ? WHITE : GOLD, rnd(1.0, 2.2), 1.5]);
+      }
+      pool.push(p);
+      continue;
+    }
+
+    // ---- appearance
+    const a = p.age / p.life;
+    let I = p.bright * (a < 0.55 ? 1 : (1 - a) / 0.45);
+    if (flags & F_STROBE && a > 0.28) I *= Math.sin(p.age * 21 + p.phase) > 0.55 ? 2.4 : 0.03;
+    if (flags & F_FLICKER && a > 0.4) I *= Math.random() < 0.45 ? 0.12 : 1.7;
+    if (flags & F_CRACKLE && a > 0.8) I *= rnd(0.3, 2);
+
+    let r = p.c[0], g = p.c[1], b = p.c[2];
+    if (p.c2) {
+      const t = clamp((a - p.shift) * 7, 0, 1);
+      r += (p.c2[0] - r) * t; g += (p.c2[1] - g) * t; b += (p.c2[2] - b) * t;
+    }
+    const hot = p.hot * Math.max(0, 1 - p.age * 5) * 0.75;
+    r += (1 - r) * hot; g += (1 - g) * hot; b += (1 - b) * hot;
+
+    const o = n * 8;
+    instData[o] = p.px; instData[o + 1] = p.py; instData[o + 2] = sx; instData[o + 3] = sy;
+    instData[o + 4] = r * I; instData[o + 5] = g * I; instData[o + 6] = b * I;
+    instData[o + 7] = Math.max(0.8, p.size * persp * unit * 1.05);
+    p.px = sx; p.py = sy;
+    parts[n++] = p;
+  }
+
+  // Keep particles that were spawned during this pass, then add the sparks.
+  for (let i = count; i < parts.length; i++) parts[n + i - count] = parts[i];
+  parts.length = n + parts.length - count;
+  for (const s of born) {
+    const p = spawn(s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8]);
+    if (!p) break;
+    p.drag = 2.4; p.grav = 0.55; p.bright = s[9]; p.hot = 0;
+    if (chance(0.3)) p.flags = F_FLICKER;
+  }
+  return n;
+}
+
+// ---------------------------------------------------------------- render
+function pass(prog, fbo, w, h) {
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+  gl.viewport(0, 0, w, h);
+  gl.useProgram(prog.p);
+}
+function bind(unitNo, tex, loc) {
+  gl.activeTexture(gl.TEXTURE0 + unitNo);
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.uniform1i(loc, unitNo);
+}
+const lightPos = new Float32Array(32), lightCol = new Float32Array(24);
+
+function render(drawCount, dt) {
+  gl.bindVertexArray(emptyVao);
+  gl.disable(gl.BLEND);
+  // 1. fade last frame (trails)
+  pass(fadeProg, trailB.fbo, W, H);
+  bind(0, trailA.tex, fadeProg.u.tex);
+  gl.uniform1f(fadeProg.u.decay, Math.pow(0.55 + 0.38 * settings.trails, dt * 60));
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+  // 2. add particles
+  gl.enable(gl.BLEND);
+  gl.blendFunc(gl.ONE, gl.ONE);
+  if (drawCount) {
+    gl.useProgram(partProg.p);
+    gl.uniform2f(partProg.u.res, W, H);
+    gl.bindVertexArray(vao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, instBuf);
+    gl.bufferSubData(gl.ARRAY_BUFFER, 0, instData, 0, drawCount * 8);
+    gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, drawCount);
+    gl.bindVertexArray(emptyVao);
+  }
+  gl.disable(gl.BLEND);
+  [trailA, trailB] = [trailB, trailA];
+
+  // 3. bloom pyramid
+  let src = trailA;
+  for (const m of mips) {
+    pass(downProg, m.fbo, m.w, m.h);
+    bind(0, src.tex, downProg.u.tex);
+    gl.uniform2f(downProg.u.texel, 1 / src.w, 1 / src.h);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    src = m;
+  }
+  gl.enable(gl.BLEND);
+  for (let i = mips.length - 1; i > 0; i--) {
+    const to = mips[i - 1], from = mips[i];
+    pass(upProg, to.fbo, to.w, to.h);
+    bind(0, from.tex, upProg.u.tex);
+    gl.uniform2f(upProg.u.texel, 1 / from.w, 1 / from.h);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  }
+  gl.disable(gl.BLEND);
+
+  // 4. sky, city, water and tone mapping
+  pass(sceneProg, null, W, H);
+  bind(0, trailA.tex, sceneProg.u.fire);
+  bind(1, mips[0].tex, sceneProg.u.bloom);
+  bind(2, cityTex, sceneProg.u.city);
+  lights.forEach((l, i) => { lightPos.set([l.x, l.y, l.i, 0], i * 4); lightCol.set(l.c, i * 3); });
+  gl.uniform4fv(sceneProg.u.lightPos, lightPos);
+  gl.uniform3fv(sceneProg.u.lightCol, lightCol);
+  gl.uniform1f(sceneProg.u.time, simTime % 1000);
+  gl.uniform1f(sceneProg.u.horizon, HORIZON_UNITS / VIEW_H);
+  gl.uniform1f(sceneProg.u.glow, settings.glow * 0.32);
+  gl.uniform1f(sceneProg.u.aspect, W / H);
+  gl.uniform2f(sceneProg.u.res, W, H);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+}
+
+// ---------------------------------------------------------------- procedural sound
+// Every sound is synthesised here; nothing is loaded from disk. Bursts are heard after they
+// are seen, and farther ones arrive later, duller and with more echo.
+const sound = (() => {
+  let ac, out, reverb, noise, booms = [], crackles = [], voices = 0;
+
+  function buffer(seconds, channels, fill) {
+    const b = ac.createBuffer(channels, Math.ceil(seconds * ac.sampleRate), ac.sampleRate);
+    for (let c = 0; c < channels; c++) {
+      const d = b.getChannelData(c);
+      fill(d, ac.sampleRate);
+      let peak = 0;
+      for (const v of d) peak = Math.max(peak, Math.abs(v));
+      for (let i = 0; i < d.length; i++) d[i] /= peak || 1;
+    }
+    return b;
+  }
+
+  // A shell bursting in open air: a sharp crack, a falling thump and a rumbling tail.
+  const boomBuffer = () => buffer(2.6, 1, (d, sr) => {
+    const pitch = rnd(70, 120), tail = rnd(0.35, 0.7), crack = rnd(0.004, 0.011), roll = rnd(7, 15);
+    const rumbleK = 1 - Math.exp(-TAU * 120 / sr);
+    let a = 0, b = 0, r1 = 0, r2 = 0, phase = 0;
+    for (let i = 0; i < d.length; i++) {
+      const t = i / sr, n = Math.random() * 2 - 1;
+      const k = 1 - Math.exp(-TAU * (100 + 3000 * Math.exp(-t * 13)) / sr);  // the brightness dies first
+      a += (n - a) * k; b += (a - b) * k;
+      r1 += (n - r1) * rumbleK; r2 += (r1 - r2) * rumbleK;
+      phase += TAU * (34 + pitch * Math.exp(-t * 10)) / sr;
+      const bang = n * Math.exp(-t / crack) * 1.5;
+      const thump = Math.sin(phase) * Math.exp(-t / 0.17);
+      const body = b * 3 * Math.exp(-t / 0.22);
+      const rumble = r2 * 4.5 * Math.exp(-t / tail) * (1 + 0.45 * Math.sin(TAU * roll * t)) * Math.min(1, t * 40);
+      d[i] = Math.tanh((bang + thump + body + rumble) * 1.5) * Math.min(1, (d.length - i) / (sr * 0.3));
+    }
+  });
+
+  // A cloud of tiny sharp snaps, thickest in the middle.
+  const crackleBuffer = () => buffer(1.5, 1, (d, sr) => {
+    for (let c = 0; c < 130; c++) {
+      const start = Math.floor((rnd(0.6) + rnd(0.6)) * sr), decay = rnd(0.0004, 0.0025) * sr, amp = 0.15 + Math.pow(rnd(1), 2);
+      let prev = 0;
+      for (let i = 0; i < decay * 6 && start + i < d.length; i++) {
+        const n = Math.random() * 2 - 1;
+        d[start + i] += (n - prev * 0.7) * amp * Math.exp(-i / decay);
+        prev = n;
+      }
+    }
+  });
+
+  // Open-air echo: a soft decaying wash plus a few distinct slaps off the city across the water.
+  const echoBuffer = () => buffer(3.4, 2, (d, sr) => {
+    let low = 0;
+    for (let i = 0; i < d.length; i++) {
+      const t = i / sr;
+      low += (Math.random() * 2 - 1 - low) * (0.04 + 0.3 * Math.exp(-t * 2));
+      d[i] = low * Math.exp(-t / 0.75) * 0.35 * Math.min(1, t * 12);
+    }
+    [[0.21, 0.9], [0.43, 0.6], [0.74, 0.45], [1.18, 0.3], [1.75, 0.18]].forEach(([at, amp]) => {
+      const start = Math.floor(at * rnd(0.88, 1.12) * sr), decay = 0.018 * sr;
+      let s = 0;
+      for (let i = 0; i < decay * 6; i++) {
+        s += (Math.random() * 2 - 1 - s) * 0.25;
+        d[start + i] += s * amp * Math.exp(-i / decay);
+      }
+    });
+  });
+
+  function start() {
+    if (!ac) {
+      ac = new AudioContext();
+      const comp = ac.createDynamicsCompressor();
+      comp.threshold.value = -16; comp.ratio.value = 5; comp.attack.value = 0.004; comp.release.value = 0.3;
+      const master = ac.createGain(), lowCut = ac.createBiquadFilter();
+      master.gain.value = 0.6; comp.connect(master).connect(ac.destination);
+      lowCut.type = "highpass"; lowCut.frequency.value = 38; lowCut.connect(comp);  // keeps the rumble from turning to mud
+      out = ac.createGain(); out.gain.value = 0.6; out.connect(lowCut);
+      reverb = ac.createConvolver(); reverb.buffer = echoBuffer(); reverb.connect(out);
+      noise = buffer(2, 1, d => { for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1; });
+      booms = Array.from({ length: 8 }, boomBuffer);
+      crackles = Array.from({ length: 4 }, crackleBuffer);
+    }
+    if (ac.state === "suspended") ac.resume();
+  }
+  const ready = () => settings.sound && ac && ac.state === "running" && voices < 48;
+
+  // source -> filter -> volume -> position, then both straight out and into the echo.
+  // With `dur` the volume fades in and out over that time; without it the buffer plays through.
+  function voice(source, { at = ac.currentTime, dur, pan = 0, gain, type = "lowpass", freq = 12000, sweep, q = 0.7, attack = 0.004, wet = 0.2 }) {
+    const f = ac.createBiquadFilter(), g = ac.createGain(), p = ac.createStereoPanner(), send = ac.createGain();
+    f.type = type; f.Q.value = q; f.frequency.setValueAtTime(freq, at);
+    if (sweep) f.frequency.exponentialRampToValueAtTime(sweep, at + dur);
+    if (dur) {
+      g.gain.setValueAtTime(0.0001, at);
+      g.gain.exponentialRampToValueAtTime(gain, at + attack);
+      g.gain.exponentialRampToValueAtTime(0.0001, at + dur);
+    } else g.gain.value = gain;
+    p.pan.value = clamp(pan, -1, 1);
+    send.gain.value = wet;
+    source.connect(f).connect(g).connect(p).connect(out);
+    p.connect(send).connect(reverb);
+    voices++;
+    source.onended = () => { voices--; p.disconnect(); };
+    source.start(at, source.loop ? rnd(1.5) : 0);
+    if (dur) source.stop(at + dur + 0.02);
+  }
+  const sample = (b, rate = 1) => { const s = ac.createBufferSource(); s.buffer = b; s.playbackRate.value = rate; return s; };
+  const hiss = () => { const s = sample(noise); s.loop = true; return s; };
+
+  return {
+    start,
+    boom(size, pan, far = 0.5) {
+      if (!ready()) return;
+      const at = ac.currentTime + 0.08 + far * 0.45 + rnd(0.04);
+      const rate = clamp(1.05 / Math.sqrt(size), 0.7, 1.8) * rnd(0.9, 1.1);  // big shells sound deeper
+      voice(sample(pick(booms), rate), { at, pan, gain: 0.8 * clamp(size, 0.3, 1.5) * (1 - far * 0.35), freq: 9000 - far * 7000, wet: 0.3 + far * 0.5 });
+    },
+    // The mortar's thud on the ground, then the fizz of the climbing shell.
+    launch(pan) {
+      if (!ready()) return;
+      voice(sample(pick(booms), rnd(1.9, 2.5)), { pan, gain: 0.2, dur: 0.22, freq: 650, wet: 0.25 });
+      voice(hiss(), { pan, gain: 0.022, dur: rnd(0.8, 1.2), attack: 0.12, type: "bandpass", freq: 2200, sweep: 5200, q: 1.4, wet: 0.15 });
+    },
+    whistle(pan, dur) {
+      if (!ready()) return;
+      this.launch(pan);
+      const at = ac.currentTime + 0.08, f = rnd(1500, 2400);
+      const tone = ac.createOscillator(), wobble = ac.createOscillator(), depth = ac.createGain();
+      tone.type = "triangle";
+      tone.frequency.setValueAtTime(f, at);
+      tone.frequency.exponentialRampToValueAtTime(f * rnd(1.25, 1.6), at + dur);
+      wobble.frequency.value = rnd(22, 40); depth.gain.value = f * 0.025;
+      wobble.connect(depth).connect(tone.frequency);
+      wobble.start(at); wobble.stop(at + dur);
+      voice(tone, { at, pan, gain: 0.028, dur, attack: dur * 0.3, freq: 6000, wet: 0.35 });
+    },
+    pop(pan) {
+      if (!ready()) return;
+      voice(sample(pick(booms), rnd(2.6, 3.6)), { pan, gain: 0.22, dur: 0.16, type: "highpass", freq: 300, wet: 0.35, at: ac.currentTime + 0.2 });
+    },
+    crackle(pan, delay, amount = 1) {
+      if (!ready()) return;
+      for (let i = 0; i < 2; i++)
+        voice(sample(pick(crackles), rnd(0.85, 1.2)), { at: ac.currentTime + delay + i * rnd(0.1, 0.25), pan: pan + rnd(-0.2, 0.2), gain: 0.3 * amount, type: "highpass", freq: 1400, wet: 0.3 });
+    },
+    fountain(pan, dur) {
+      if (!ready()) return;
+      voice(hiss(), { pan, gain: 0.06, dur, attack: 0.4, type: "bandpass", freq: 3200, q: 0.5, wet: 0.1 });
+      for (let t = 0.2; t < dur - 0.8; t += rnd(0.7, 1.1))
+        voice(sample(pick(crackles), rnd(0.9, 1.3)), { at: ac.currentTime + t, pan, gain: 0.07, type: "highpass", freq: 2500, wet: 0.1 });
+    },
+  };
+})();
+
+// ---------------------------------------------------------------- input / UI
+for (const key of Object.keys(EFFECTS)) $("kind").add(new Option(key[0].toUpperCase() + key.slice(1), key));
+for (const id of ["rate", "size", "trails", "glow", "gravity", "wind"])
+  $(id).addEventListener("input", e => settings[id] = +e.target.value);
+function toggle(id) { settings[id] = !settings[id]; $(id).setAttribute("aria-pressed", settings[id]); }
+$("auto").onclick = () => toggle("auto");
+$("sound").onclick = () => { toggle("sound"); sound.start(); };
+$("finale").onclick = () => finale();
+function fullscreen() { document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen().catch(() => {}); }
+$("full").onclick = fullscreen;
+$("kind").onchange = e => { launch(undefined, undefined, e.target.value); e.target.blur(); };
+
+let paused = false, holding = null, holdClock = 0;
+const toWorld = e => [e.clientX / innerWidth * worldW, (1 - e.clientY / innerHeight) * VIEW_H - HORIZON_UNITS];
+canvas.addEventListener("pointerdown", e => {
+  sound.start();
+  if (e.button !== 0) return;
+  holding = toWorld(e); holdClock = 0.22;
+  const [x, y] = holding;
+  if (y < 60) fountain(x); else launch(x, y);
+  canvas.setPointerCapture(e.pointerId);
+});
+canvas.addEventListener("pointermove", e => { if (holding) holding = toWorld(e); });
+for (const ev of ["pointerup", "pointercancel"]) canvas.addEventListener(ev, () => holding = null);
+addEventListener("keydown", e => {
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  sound.start();
+  const k = e.key.toLowerCase();
+  if (k === " ") { e.preventDefault(); if (!e.repeat) finale(); }
+  else if (k === "h") { $("panel").classList.toggle("hidden"); $("name").classList.toggle("hidden"); }
+  else if (k === "f") fullscreen();
+  else if (k === "p") paused = !paused;
+  else if (k === "c") {
+    parts.length = 0; queue = []; emitters = []; lights.forEach(l => l.i = 0);
+    for (const t of [trailA, trailB]) { gl.bindFramebuffer(gl.FRAMEBUFFER, t.fbo); gl.clear(gl.COLOR_BUFFER_BIT); }
+  }
+});
+let idleTimer;
+const wake = () => { $("panel").classList.remove("idle"); clearTimeout(idleTimer); idleTimer = setTimeout(() => $("panel").classList.add("idle"), 3500); };
+addEventListener("pointermove", wake); addEventListener("pointerdown", wake); wake();
+addEventListener("resize", () => { resize(); if (paused) render(0, 0); });  // a resize clears the canvas
+
+// ---------------------------------------------------------------- main loop
+function step(dt) {
+  direct(dt);
+  emitters = emitters.filter(e => e(dt));
+  if (holding && (holdClock -= dt) <= 0) {
+    holdClock = 0.16;
+    if (holding[1] >= 60) launch(holding[0] + rnd(-40, 40), holding[1] + rnd(-40, 40));
+  }
+  render(update(dt), dt);
+}
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min((now - last) / 1000, 1 / 30);
+  last = now;
+  if (!paused && dt > 0) step(dt);
+  requestAnimationFrame(frame);
+}
+canvas.addEventListener("webglcontextlost", e => e.preventDefault());
+canvas.addEventListener("webglcontextrestored", () => location.reload());
+
+resize();
+later(0.1, () => launch(worldW * 0.5, 560, "chrysanthemum"));
+later(0.5, () => launch(worldW * 0.25, 480));
+later(0.8, () => launch(worldW * 0.75, 620));
+autoTimer = 1.4;
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
