@@ -14,14 +14,54 @@ A procedural fireworks show in a single HTML file, with no dependencies and noth
 - **A whole scene** — synchronized volleys, ground fountains, and a randomly built city skyline reflected in water
 - **Synthesized sound** — mortar thuds, whistles, booms with echo that arrive after the flash, and crackles, all generated in code
 
-## Run it
+## How to run it
 
-Download or clone the repository, then:
+There is nothing to build or install. You need a browser with WebGL 2, which current versions of Edge, Chrome and Firefox have. It has been tested on Windows 11 with Edge.
 
-- **Windows:** double-click `Fireworks.cmd` to open the show in its own window (uses Microsoft Edge).
-- **Anywhere else:** open `fireworks.html` in a browser that supports WebGL 2.
+### 1. Get the files
 
-Sound starts after your first click or key press.
+**Without Git:** click the green **Code** button at the top of this page, choose **Download ZIP**, then extract the ZIP. Don't run it from inside the ZIP.
+
+**With Git:**
+
+```sh
+git clone https://github.com/dispaz/window-fireworks.git
+cd window-fireworks
+```
+
+### 2. Start the show
+
+**Windows:** double-click `Fireworks.cmd`, or run it from PowerShell inside the folder:
+
+```powershell
+.\Fireworks.cmd
+```
+
+The show opens in its own window, without tabs or an address bar. It uses Microsoft Edge. Windows may ask you to confirm before running a downloaded `.cmd` file; you can open `fireworks.html` in your browser instead.
+
+**macOS:**
+
+```sh
+open fireworks.html
+```
+
+**Linux:**
+
+```sh
+xdg-open fireworks.html
+```
+
+You can also just double-click `fireworks.html` on any system.
+
+### 3. Enjoy
+
+The show starts on its own. Click once or press any key to turn the sound on, and press `F` for full screen.
+
+### If something goes wrong
+
+- **A message says it needs WebGL 2:** update your browser, and check that hardware acceleration is turned on in its settings.
+- **No sound:** click inside the window once, and check that the **Sound** button in the panel is highlighted.
+- **It stutters:** lower **Rate** and **Size** in the panel, or make the window smaller.
 
 ## Controls
 
@@ -36,3 +76,7 @@ Sound starts after your first click or key press.
 | `C` | Clear the sky |
 
 The panel also has sliders for rate, size, trails, glow, gravity and wind, and a menu to pick a single effect.
+
+## License
+
+[MIT](LICENSE)
